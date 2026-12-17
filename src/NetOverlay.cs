@@ -23,12 +23,15 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using System.Reflection;
+using System.Diagnostics;
+using System.IO;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetOverlay")]
 [assembly: AssemblyProduct("NetOverlay")]
 [assembly: AssemblyDescription("Always-on-top network stats overlay for games")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 class PingStats
 {
@@ -579,13 +582,181 @@ class Overlay : Form
         if (corner != null && !Positions.Any(p => p[0] == corner)) corner = null;
         opacity = Math.Max(0.1, Math.Min(1.0, opacity));
 
+        try { SetProcessDPIAware(); } catch { }
+        Application.EnableVisualStyles();
+
+        // The same exe is the installer: run from anywhere but the install folder,
+        // it offers to install itself. "--portable" skips that.
+        if (args.Contains("--uninstall")) { Installer.Uninstall(); return; }
+        if (!args.Contains("--portable") && !Installer.IsRunningInstalled())
+        {
+            if (Installer.Offer(args)) return; // installed (and launched) or cancelled
+        }
+
         bool fresh;
         using (new Mutex(true, "NetOverlay_SingleInstance", out fresh))
         {
             if (!fresh) { ShowSignal.Set(); return; } // already running: tell it to show itself
-            try { SetProcessDPIAware(); } catch { }
-            Application.EnableVisualStyles();
             Application.Run(new Overlay(target, corner, opacity));
         }
+    }
+}
+
+// ---------- self-installer ----------
+// Installs per-user (no admin): %LOCALAPPDATA%\Programs\NetOverlay, Start Menu
+// shortcut, optional desktop shortcut / start with Windows, and an entry in
+// Settings > Apps whose Uninstall runs "NetOverlay.exe --uninstall".
+static class Installer
+{
+    public const string Version = "1.1.0";
+    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\NetOverlay";
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\NetOverlay"); } }
+    static string Exe { get { return Path.Combine(Dir, "NetOverlay.exe"); } }
+    static string StartMenuLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "NetOverlay.lnk"); } }
+    static string DesktopLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NetOverlay.lnk"); } }
+
+    public static bool IsRunningInstalled()
+    {
+        return string.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(Exe),
+                             StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Returns true if this process should exit (installed and launched, or cancelled);
+    // false to just run from where it is.
+    public static bool Offer(string[] args)
+    {
+        bool upgrading = File.Exists(Exe);
+        using (var f = new Form())
+        {
+            f.Text = "NetOverlay " + Version + " Setup";
+            f.FormBorderStyle = FormBorderStyle.FixedDialog;
+            f.MaximizeBox = f.MinimizeBox = false;
+            f.StartPosition = FormStartPosition.CenterScreen;
+            f.Font = new Font("Segoe UI", 9.5f);
+            f.AutoScaleMode = AutoScaleMode.Font;
+            f.ClientSize = new Size(420, 230);
+            try { f.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            var title = new Label { Text = upgrading ? "Update NetOverlay" : "Install NetOverlay",
+                                    Font = new Font("Segoe UI", 13f, FontStyle.Bold), AutoSize = true, Location = new Point(18, 14) };
+            var info = new Label { Text = "An always-on-top bar showing ping, jitter, packet loss and bandwidth over any game.\n" +
+                                          "Installs just for you; no admin needed. Uninstall any time from Settings > Apps.",
+                                   Location = new Point(20, 48), Size = new Size(385, 52) };
+            var desktop = new CheckBox { Text = "Create a desktop shortcut", Checked = !upgrading || File.Exists(DesktopLink),
+                                         AutoSize = true, Location = new Point(22, 108) };
+            var startup = new CheckBox { Text = "Start NetOverlay when Windows starts", Checked = !upgrading || HasRunEntry(),
+                                         AutoSize = true, Location = new Point(22, 134) };
+            var install = new Button { Text = upgrading ? "Update" : "Install", DialogResult = DialogResult.Yes,
+                                       Size = new Size(100, 30), Location = new Point(300, 184) };
+            var portable = new Button { Text = "Just run it", DialogResult = DialogResult.No,
+                                        Size = new Size(100, 30), Location = new Point(192, 184) };
+            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel,
+                                      Size = new Size(84, 30), Location = new Point(20, 184) };
+            f.Controls.AddRange(new Control[] { title, info, desktop, startup, install, portable, cancel });
+            f.AcceptButton = install;
+            f.CancelButton = cancel;
+
+            var choice = f.ShowDialog();
+            if (choice == DialogResult.Cancel) return true;
+            if (choice == DialogResult.No) return false;
+
+            try
+            {
+                Install(desktop.Checked, startup.Checked);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Install failed:\n\n" + ex.Message, "NetOverlay", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return true;
+            }
+            Process.Start(new ProcessStartInfo(Exe) { WorkingDirectory = Dir });
+            return true;
+        }
+    }
+
+    static void StopOtherCopies()
+    {
+        int me = Process.GetCurrentProcess().Id;
+        foreach (var p in Process.GetProcessesByName("NetOverlay"))
+        {
+            if (p.Id == me) continue;
+            try { p.Kill(); p.WaitForExit(3000); } catch { }
+        }
+    }
+
+    static void Install(bool desktopShortcut, bool startWithWindows)
+    {
+        StopOtherCopies();
+        Directory.CreateDirectory(Dir);
+        File.Copy(Application.ExecutablePath, Exe, true);
+
+        CreateShortcut(StartMenuLink);
+        if (desktopShortcut) CreateShortcut(DesktopLink);
+        else if (File.Exists(DesktopLink)) File.Delete(DesktopLink);
+
+        using (var run = Registry.CurrentUser.CreateSubKey(RunKey))
+        {
+            if (startWithWindows) run.SetValue("NetOverlay", "\"" + Exe + "\"");
+            else run.DeleteValue("NetOverlay", false);
+        }
+
+        using (var k = Registry.CurrentUser.CreateSubKey(UninstallKey))
+        {
+            k.SetValue("DisplayName", "NetOverlay");
+            k.SetValue("DisplayVersion", Version);
+            k.SetValue("Publisher", "NetOverlay");
+            k.SetValue("DisplayIcon", "\"" + Exe + "\",0");
+            k.SetValue("InstallLocation", Dir);
+            k.SetValue("UninstallString", "\"" + Exe + "\" --uninstall");
+            k.SetValue("URLInfoAbout", "https://github.com/Michael-Pham1/NetOverlay");
+            k.SetValue("EstimatedSize", (int)Math.Max(1, new FileInfo(Exe).Length / 1024), RegistryValueKind.DWord);
+            k.SetValue("NoModify", 1, RegistryValueKind.DWord);
+            k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+        }
+        // Remove leftovers from the old script-based installer.
+        try { File.Delete(Path.Combine(Dir, "uninstall.ps1")); } catch { }
+    }
+
+    public static void Uninstall()
+    {
+        if (MessageBox.Show("Remove NetOverlay and its settings from this PC?", "Uninstall NetOverlay",
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+        StopOtherCopies();
+        try { File.Delete(StartMenuLink); } catch { }
+        try { File.Delete(DesktopLink); } catch { }
+        try { using (var r = Registry.CurrentUser.CreateSubKey(RunKey)) r.DeleteValue("NetOverlay", false); } catch { }
+        try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\NetOverlay", false); } catch { }
+        try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
+
+        // This exe may be the one in the install folder, so delete the folder after we exit.
+        if (Directory.Exists(Dir))
+            Process.Start(new ProcessStartInfo("cmd.exe", "/c timeout /t 2 /nobreak >nul & rmdir /s /q \"" + Dir + "\"")
+                          { WindowStyle = ProcessWindowStyle.Hidden, CreateNoWindow = true });
+
+        MessageBox.Show("NetOverlay has been uninstalled.", "NetOverlay", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    static bool HasRunEntry()
+    {
+        using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
+            return k != null && k.GetValue("NetOverlay") != null;
+    }
+
+    static void CreateShortcut(string path)
+    {
+        var shellType = Type.GetTypeFromProgID("WScript.Shell");
+        object shell = Activator.CreateInstance(shellType);
+        object link = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
+        var t = link.GetType();
+        t.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { Exe });
+        t.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link, new object[] { Dir });
+        t.InvokeMember("IconLocation", BindingFlags.SetProperty, null, link, new object[] { Exe + ",0" });
+        t.InvokeMember("Description", BindingFlags.SetProperty, null, link, new object[] { "Network stats overlay for games" });
+        t.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+        Marshal.FinalReleaseComObject(link);
+        Marshal.FinalReleaseComObject(shell);
     }
 }

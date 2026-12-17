@@ -27,11 +27,21 @@ see which server a game is using over UDP. If you know a server's IP, launch wit
 
 ## Install
 
-1. Double-click **`Install.bat`**.
-2. That's it: it builds the app (using the C# compiler built into Windows), installs it to
-   `%LOCALAPPDATA%\Programs\NetOverlay`, adds Start Menu and desktop shortcuts, and starts it.
+1. Download **`NetOverlay-Setup.exe`** from the
+   [latest release](https://github.com/Michael-Pham1/NetOverlay/releases/latest).
+2. Run it and click **Install**. You can choose a desktop shortcut and whether it starts with Windows.
 
-No admin rights needed. Uninstall from **Settings → Apps → NetOverlay**.
+That's it. It installs just for you (no admin needed) to `%LOCALAPPDATA%\Programs\NetOverlay`,
+adds a Start Menu entry, and starts right away. Run a newer setup the same way to update.
+Click **Just run it** instead to try it without installing.
+
+**"Windows protected your PC"?** The app isn't code-signed (that costs money), so SmartScreen
+may warn the first time. Click **More info → Run anyway**. The full source is in this repo if
+you'd rather build it yourself (see below).
+
+**Uninstall:** Settings → Apps → Installed apps → NetOverlay → Uninstall.
+
+Works on Windows 10 and 11 (uses .NET Framework 4, which is built in).
 
 ## Using it
 
@@ -65,6 +75,7 @@ allow other windows to draw over true *exclusive* fullscreen.
 | `--target <host>` | `1.1.1.1` | Host to ping |
 | `--opacity <0.1–1.0>` | `0.75` | Bar opacity |
 | `--corner tl\|tc\|tr\|bl\|bc\|br` | saved choice | Override the position |
+| `--portable` | | Run without offering to install |
 
 ## Building
 
@@ -72,5 +83,6 @@ allow other windows to draw over true *exclusive* fullscreen.
 .\build.ps1
 ```
 
-Outputs `bin\NetOverlay.exe`. Uses the .NET Framework 4 `csc.exe` that ships with Windows.
+Outputs `bin\NetOverlay.exe` using the .NET Framework 4 `csc.exe` that ships with Windows (no SDK or
+Visual Studio needed). Or double-click **`Install.bat`** to build and open the installer in one go.
 Source is a single file: [`src/NetOverlay.cs`](src/NetOverlay.cs).

@@ -311,7 +311,7 @@ sealed class ServerTracker : IDisposable
     volatile IPAddress server;      // what the game talks to
     volatile IPAddress pingHost;    // what we actually ping (server, or the last hop before it)
     volatile string gameName;
-    volatile bool approximate, unreachable;
+    volatile bool approximate, unreachable, confirmed; // confirmed: pingHost has replied
     int gamePid, quietWindows;
 
     public ServerTracker()
@@ -323,7 +323,7 @@ sealed class ServerTracker : IDisposable
         pinger.Start();
     }
 
-    public bool HasServer { get { return server != null && pingHost != null && !unreachable; } }
+    public bool HasServer { get { return server != null && pingHost != null && confirmed && !unreachable; } }
     public bool Approximate { get { return approximate; } }
 
     public string Describe()
@@ -484,7 +484,7 @@ sealed class ServerTracker : IDisposable
                     tracking = s;
                     pingHost = s;
                     approximate = unreachable = false;
-                    failsInARow = 0; everAnswered = traced = false;
+                    failsInARow = 0; everAnswered = traced = confirmed = false;
                     Stats.Clear();
                 }
 
@@ -493,7 +493,7 @@ sealed class ServerTracker : IDisposable
                 {
                     long ms = Send(p, host, 900, 128);
                     Stats.Add(ms);
-                    if (ms >= 0) { everAnswered = true; failsInARow = 0; unreachable = false; }
+                    if (ms >= 0) { everAnswered = true; confirmed = true; failsInARow = 0; unreachable = false; }
                     else failsInARow++;
 
                     // Server never answers pings: find the closest hop that does.
@@ -503,7 +503,7 @@ sealed class ServerTracker : IDisposable
                         var hop = LastHopBefore(p, s);
                         if (!Equals(server, s)) continue; // server changed while tracing
                         Stats.Clear();
-                        if (hop != null) { pingHost = hop; approximate = true; }
+                        if (hop != null) { pingHost = hop; approximate = true; confirmed = false; }
                         else unreachable = true;
                     }
                 }

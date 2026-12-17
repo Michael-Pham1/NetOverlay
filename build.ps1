@@ -73,6 +73,6 @@ $bin = Join-Path $root 'bin'
 New-Item -ItemType Directory -Force $bin | Out-Null
 $exe = Join-Path $bin 'NetOverlay.exe'
 & $csc /nologo /target:winexe /optimize+ /codepage:65001 "/win32icon:$ico" "/out:$exe" `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll (Join-Path $root 'src\NetOverlay.cs')
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll (Join-Path $root 'src\*.cs')
 if ($LASTEXITCODE -ne 0) { throw "Build failed (csc exit code $LASTEXITCODE)." }
 Write-Host "Built $exe"

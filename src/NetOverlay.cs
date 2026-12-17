@@ -30,14 +30,19 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("NetOverlay")]
 [assembly: AssemblyProduct("NetOverlay")]
 [assembly: AssemblyDescription("Always-on-top network stats overlay for games")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 class PingStats
 {
     readonly object gate = new object();
     readonly Queue<long> samples = new Queue<long>(); // -1 = lost
     const int Window = 30;
+
+    public void Clear()
+    {
+        lock (gate) samples.Clear();
+    }
 
     public void Add(long ms)
     {
@@ -118,8 +123,10 @@ class Overlay : Form
         startupItem = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleStartup(); });
         startupItem.Checked = IsInStartup();
         LoadShown();
+        serverItem = new ToolStripMenuItem("Game server ping (asks for admin)", null, delegate { ToggleServerMode(); });
         menu.Items.Add(showItem);
         menu.Items.Add(BuildShowMenu());
+        menu.Items.Add(serverItem);
         menu.Items.Add(BuildPositionMenu());
         menu.Items.Add(startupItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -135,6 +142,7 @@ class Overlay : Form
         {
             while (running)
             {
+                if (ShowSignal == null) { Thread.Sleep(1000); continue; }
                 if (ShowSignal.WaitOne(1000) && running && IsHandleCreated)
                     try { BeginInvoke((MethodInvoker)delegate { if (!Visible) ToggleVisible(); }); } catch { }
             }
@@ -144,9 +152,81 @@ class Overlay : Form
         var t = new Thread(PingLoop) { IsBackground = true };
         t.Start();
 
+        if (ServerModeSaved() && Elevation.IsAdmin()) StartTracker(false);
+        serverItem.Checked = tracker != null;
+
         uiTimer.Interval = 1000;
-        uiTimer.Tick += delegate { SampleBandwidth(); Invalidate(); };
+        uiTimer.Tick += delegate { SampleBandwidth(); UpdateTooltip(); Invalidate(); };
         uiTimer.Start();
+    }
+
+    // ---------- game server mode ----------
+
+    readonly ToolStripMenuItem serverItem;
+    ServerTracker tracker;
+
+    public static bool ServerModeSaved()
+    {
+        try
+        {
+            using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(SettingsKey))
+                return k != null && (k.GetValue("ServerMode") as int? ?? 0) == 1;
+        }
+        catch { return false; }
+    }
+
+    public static void SaveServerMode(bool on)
+    {
+        try
+        {
+            using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(SettingsKey))
+                k.SetValue("ServerMode", on ? 1 : 0, Microsoft.Win32.RegistryValueKind.DWord);
+        }
+        catch { }
+    }
+
+    bool StartTracker(bool tellUser)
+    {
+        try { tracker = new ServerTracker(); return true; }
+        catch (Exception ex)
+        {
+            tracker = null;
+            if (tellUser)
+                MessageBox.Show("Couldn't start game server detection:\n\n" + ex.Message, "NetOverlay",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+    }
+
+    void ToggleServerMode()
+    {
+        if (tracker != null)
+        {
+            tracker.Dispose();
+            tracker = null;
+            SaveServerMode(false);
+        }
+        else if (Elevation.IsAdmin())
+        {
+            SaveServerMode(StartTracker(true));
+        }
+        else
+        {
+            // Needs admin: restart this app as admin (Windows asks first).
+            SaveServerMode(true);
+            if (Elevation.RelaunchAsAdmin(Environment.GetCommandLineArgs().Skip(1))) { Close(); return; }
+            SaveServerMode(false);
+        }
+        serverItem.Checked = tracker != null;
+        FitSize();
+        Invalidate();
+    }
+
+    void UpdateTooltip()
+    {
+        string tip = "NetOverlay: " + (Visible ? "ON" : "OFF") + " (click to toggle)\n" +
+                     (tracker != null ? "Server: " + tracker.Describe() : "Pinging " + target);
+        tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
     }
 
     // Click-through, never steals focus, no alt-tab entry, always on top.
@@ -187,6 +267,7 @@ class Overlay : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         running = false;
+        if (tracker != null) tracker.Dispose();
         UnregisterHotKey(Handle, HK_TOGGLE);
         UnregisterHotKey(Handle, HK_MOVE);
         UnregisterHotKey(Handle, HK_QUIT);
@@ -211,8 +292,7 @@ class Overlay : Form
     void UpdateTray(bool on)
     {
         showItem.Checked = on;
-        string tip = "NetOverlay: " + (on ? "ON" : "OFF") + " (click to toggle)\nPinging " + target;
-        tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+        UpdateTooltip();
 
         // Four little signal bars: green when on, grey when off.
         var old = trayIcon;
@@ -249,7 +329,10 @@ class Overlay : Form
             else
             {
                 // Re-launch with the same options this copy was started with.
-                var args = Environment.GetCommandLineArgs().Skip(1).Select(a => "\"" + a + "\"");
+                var all = Environment.GetCommandLineArgs().Skip(1).ToList();
+                int after = all.IndexOf("--after");
+                if (after >= 0) all.RemoveRange(after, Math.Min(2, all.Count - after));
+                var args = all.Select(a => "\"" + a + "\"");
                 k.SetValue("NetOverlay", "\"" + Application.ExecutablePath + "\" " + string.Join(" ", args));
             }
         }
@@ -423,8 +506,17 @@ class Overlay : Form
     // PING   23ms  JIT  2ms  LOSS  0.0%  LAN  1ms  (down)  1.2  (up)  0.3 Mbps
     List<KeyValuePair<string, Color>> Segments()
     {
+        // Ping / jitter / loss come from the game server when one is detected,
+        // otherwise from the general internet target. The label says which.
+        string pingLabel = "PING ";
+        var source = net;
+        if (tracker != null)
+        {
+            if (tracker.HasServer) { source = tracker.Stats; pingLabel = tracker.Approximate ? "SRV~ " : "SRV  "; }
+            else pingLabel = "NET  ";
+        }
         long last; double avg, jit, loss; int count;
-        net.Snapshot(out last, out avg, out jit, out loss, out count);
+        source.Snapshot(out last, out avg, out jit, out loss, out count);
         long lLast; double lAvg, lJit, lLoss; int lCount;
         lan.Snapshot(out lLast, out lAvg, out lJit, out lLoss, out lCount);
         if (count < 2) jit = -1;
@@ -436,7 +528,7 @@ class Overlay : Form
         Func<string, string> lbl = t => (s.Count == 0 ? "" : "  ") + t;
         string down = ((char)0x2193).ToString(), up = ((char)0x2191).ToString();
 
-        if (IsShown("ping")) { add(lbl("PING "), Label); add(Num(last, 4, "0") + "ms", Grade(last, 60, 120)); }
+        if (IsShown("ping")) { add(lbl(pingLabel), Label); add(Num(last, 4, "0") + "ms", Grade(last, 60, 120)); }
         if (IsShown("jit"))  { add(lbl("JIT "), Label);  add(Num(jit, 3, "0") + "ms", Grade(jit, 10, 30)); }
         if (IsShown("loss")) { add(lbl("LOSS "), Label); add(Num(loss, 4, "0.0") + "%", Grade(loss, 0.01, 2)); }
         if (IsShown("lan"))  { add(lbl("LAN "), Label);  add(Num(lLast, 3, "0") + "ms", Grade(lLast, 15, 40)); }
@@ -488,7 +580,7 @@ class Overlay : Form
 
     ToolStripMenuItem BuildShowMenu()
     {
-        var parent = new ToolStripMenuItem("What to show");
+        var parent = new ToolStripMenuItem("Info toggle");
         foreach (var c in StatChoices)
         {
             string id = c[0];
@@ -546,8 +638,15 @@ class Overlay : Form
         }
     }
 
-    static readonly EventWaitHandle ShowSignal =
-        new EventWaitHandle(false, EventResetMode.AutoReset, "NetOverlay_Show");
+    // Set by a second launch to bring the bar back. May be null if it can't be opened
+    // (e.g. the running copy is admin and this one isn't).
+    static EventWaitHandle ShowSignal;
+
+    static EventWaitHandle OpenShowSignal()
+    {
+        try { return new EventWaitHandle(false, EventResetMode.AutoReset, "NetOverlay_Show"); }
+        catch { return null; }
+    }
 
     void ShowWelcomeOnce()
     {
@@ -588,15 +687,35 @@ class Overlay : Form
         // The same exe is the installer: run from anywhere but the install folder,
         // it offers to install itself. "--portable" skips that.
         if (args.Contains("--uninstall")) { Installer.Uninstall(); return; }
+        int diag = Array.IndexOf(args, "--diagnose");
+        if (diag >= 0 && diag + 1 < args.Length) { ServerTracker.Diagnose(args[diag + 1]); return; }
         if (!args.Contains("--portable") && !Installer.IsRunningInstalled())
         {
             if (Installer.Offer(args)) return; // installed (and launched) or cancelled
         }
 
-        bool fresh;
-        using (new Mutex(true, "NetOverlay_SingleInstance", out fresh))
+        // Restarted as admin for game server ping: wait for the old copy to close.
+        int afterIdx = Array.IndexOf(args, "--after");
+        int oldPid;
+        if (afterIdx >= 0 && afterIdx + 1 < args.Length && int.TryParse(args[afterIdx + 1], out oldPid))
         {
-            if (!fresh) { ShowSignal.Set(); return; } // already running: tell it to show itself
+            try { Process.GetProcessById(oldPid).WaitForExit(10000); } catch { }
+        }
+        // Game server ping was left on: restart as admin (Windows asks). If declined, turn it off.
+        else if (ServerModeSaved() && !Elevation.IsAdmin())
+        {
+            if (Elevation.RelaunchAsAdmin(args)) return;
+            SaveServerMode(false);
+        }
+
+        ShowSignal = OpenShowSignal();
+        bool fresh;
+        Mutex mutex;
+        try { mutex = new Mutex(true, "NetOverlay_SingleInstance", out fresh); }
+        catch (UnauthorizedAccessException) { return; } // an admin copy is already running
+        using (mutex)
+        {
+            if (!fresh) { if (ShowSignal != null) ShowSignal.Set(); return; } // already running: tell it to show itself
             Application.Run(new Overlay(target, corner, opacity));
         }
     }
@@ -608,7 +727,7 @@ class Overlay : Form
 // Settings > Apps whose Uninstall runs "NetOverlay.exe --uninstall".
 static class Installer
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.2.0";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\NetOverlay";
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -668,7 +787,9 @@ static class Installer
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Install failed:\n\n" + ex.Message, "NetOverlay", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                string hint = ex is IOException || ex is UnauthorizedAccessException
+                    ? "\n\nIf NetOverlay is running, quit it from its tray icon and run setup again." : "";
+                MessageBox.Show("Install failed:\n\n" + ex.Message + hint, "NetOverlay", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return true;
             }
             Process.Start(new ProcessStartInfo(Exe) { WorkingDirectory = Dir });
